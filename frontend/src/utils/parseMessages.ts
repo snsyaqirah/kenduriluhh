@@ -21,10 +21,16 @@ export interface LogisticsEvent {
   date?: string;
 }
 
+export interface MenuItem {
+  name: string;
+  category: string;
+}
+
 export interface ParsedOutput {
   budget: BudgetData | null;
   logistics: LogisticsEvent[];
   menuItems: string[];
+  menuWithCategories: MenuItem[];
   finalSummary: string | null;
   totalPax: number | null;
   isHalal: boolean;
@@ -51,6 +57,26 @@ function parseRm(s: string): number | null {
 
 function parseFirstRm(text: string): number | null {
   return parseRm(text) ?? null;
+}
+
+function normalizeCategoryLabel(raw: string): string {
+  const r = raw.toLowerCase().trim();
+  if (/main\s+rice/.test(r)) return 'Main Rice';
+  if (/main\s+dish/.test(r)) return 'Main Dish';
+  if (/side\s+dish/.test(r)) return 'Side Dish';
+  if (/dessert/.test(r)) return 'Dessert';
+  if (/soup/.test(r)) return 'Soup';
+  return 'Main Dish';
+}
+
+function guessCategoryFromName(name: string): string {
+  const n = name.toLowerCase();
+  if (/\bnasi\b|rice\b|biryani/i.test(n)) return 'Main Rice';
+  if (/kuih|wajik|sago|pengat|pudding|agar|jelly|cendol|tepung|talam|seri muka/i.test(n)) return 'Dessert';
+  if (/sup\b|soup\b|dalca|dhal|lentil/i.test(n)) return 'Soup';
+  if (/acar|ulam|salad|pucuk|kerabu|sambal|chutney/i.test(n)) return 'Side Dish';
+  if (/gulai|kari|rendang|masak\s+merah|lemak|curry|ayam|daging|ikan|udang|sotong|kambing|percik|bakar/i.test(n)) return 'Main Dish';
+  return 'Main Dish';
 }
 
 export function parseMessages(messages: AgentMessage[], mode: 'katering' | 'rewang', language: 'ms' | 'en' = 'ms'): ParsedOutput {
@@ -118,17 +144,19 @@ export function parseMessages(messages: AgentMessage[], mode: 'katering' | 'rewa
       : { 'T-3': '3 Hari Sebelum', 'T-2': '2 Hari Sebelum', 'T-1': '1 Hari Sebelum', 'T-0': 'Hari Majlis' };
 
     for (const block of blocks) {
-      const keyMatch = block.match(/^(T-\d+|Hari Majlis|Event Day)/i);
+      // Filter empty lines first so leading blank lines don't shift the header
+      const nonEmpty = block.split('\n').filter((l) => l.trim().length > 0);
+      if (nonEmpty.length === 0) continue;
+      const keyMatch = nonEmpty[0].match(/^(T-\d+|Hari Majlis|Event Day)/i);
       if (!keyMatch) continue;
       const rawKey = keyMatch[1];
       const key = rawKey.toUpperCase().startsWith('T-') ? rawKey.toUpperCase() : 'T-0';
       const label = labelMap[key] ?? rawKey;
-      // Date: look for "(dd Month yyyy)" or "dd/mm"
+      // Date: look for "(dd/mm/yyyy)" or "(dd Month yyyy)"
       const dateMatch = block.match(/\(([^)]+(?:202[0-9]|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[^)]*)\)/i);
       const date = dateMatch ? dateMatch[1] : undefined;
-      // Tasks: everything after the first colon/dash on subsequent lines
-      const tasks = block
-        .split('\n')
+      // Tasks: all non-empty lines after the header line
+      const tasks = nonEmpty
         .slice(1)
         .filter((l) => l.trim().length > 3)
         .map((l) => l.replace(/^[-•*\d.]+\s*/, '').trim())
@@ -152,28 +180,100 @@ export function parseMessages(messages: AgentMessage[], mode: 'katering' | 'rewa
 
   // ── Menu items ────────────────────────────────────────────────────────────
   let menuItems: string[] = [];
+  const categoryMap: Record<string, string> = {};
 
-  // Prefer Tok Penghulu's "menu muktamad / final menu" line
+  // Helper: check if a string looks like a dish name (not a quantity, metadata label, or category word)
+  const isDishName = (s: string) => {
+    if (s.length <= 2 || s.length >= 60) return false;
+    if (/\d+\s*(?:kg|g\b|liter|litre|ml\b|rm\b|pax|gantang|hour|min)/i.test(s)) return false;
+    if (/^(?:quantity|prep\s+time|cooking\s+time|main\s+ingredients?|source|carbohydrate|vegetable\s+dish?|starch|protein|category|note|tip|instruction|step)s?$/i.test(s)) return false;
+    return true;
+  };
+
+  // Strategy 1: Tok Penghulu SELESAI — "Menu muktamad/final/akhir: A, B, C"
   if (tokPenghuluFinal) {
     const plain = stripMd(tokPenghuluFinal.content);
     const menuLine = plain.match(/menu\s+(?:muktamad|final|akhir)[:\s]+([^\n.]+)/i);
-    if (menuLine) {
-      menuItems = menuLine[1]
-        .split(/,|;|\+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 2)
-        .slice(0, 8);
+    if (menuLine && menuLine[1].trim().length > 2) {
+      const items = menuLine[1].split(/,|;|\+/).map((s) => s.trim()).filter(isDishName);
+      if (items.length > 0) menuItems = items.slice(0, 8);
     }
   }
 
-  // Fallback: numbered list from last Mak Tok message
+  // Strategy 2: Mak Tok message — try all four BM/EN formats, pick the winner
   if (menuItems.length === 0 && lastMakTok) {
     const plain = stripMd(lastMakTok.content);
-    menuItems = (plain.match(/^\d+\.\s+(.+)$/gm) ?? [])
-      .map((s) => s.replace(/^\d+\.\s+/, '').split(/[:(]/)[0].trim())
-      .filter((s) => s.length > 2 && s.length < 60)
-      .slice(0, 8);
+
+    // 2a: Numbered — handles both "1. Nasi Minyak" and "1. Carbohydrate: Nasi Minyak (desc)"
+    const numbered = (plain.match(/^\d+[.)]\s+(.+)$/gm) ?? [])
+      .map((s) => {
+        const body = s.replace(/^\d+[.)]\s+/, '');
+        const colonIdx = body.indexOf(':');
+        // If there's a colon, take what's AFTER it (the dish name), not the category label before it
+        const name = colonIdx >= 0 ? body.slice(colonIdx + 1) : body;
+        return name.split(/[(\[]/)[0].trim();
+      })
+      .filter(isDishName);
+
+    // 2b: EN category labels only — "Main Rice: X", "Side Dish: X", "Dessert: X"
+    const labeledMatches = [...plain.matchAll(
+      /^(main\s+rice|main\s+dish[^:\n]*|side\s+dish|dessert|soup)[:\s]+(.+)$/gim
+    )];
+    const labeled = labeledMatches
+      .map((m) => m[2].split(/[(\[]/)[0].trim())
+      .filter(isDishName);
+    // Populate categoryMap from explicit labels for use in menuWithCategories
+    labeledMatches.forEach((m) => {
+      const name = m[2].split(/[(\[]/)[0].trim();
+      if (isDishName(name)) categoryMap[name] = normalizeCategoryLabel(m[1]);
+    });
+
+    // 2c: Comma-separated after header "cadangan menu: A, B, C"
+    let commaList: string[] = [];
+    const commaMatch = plain.match(
+      /(?:cadangan\s+menu|menu\s+yang\s+dicadangkan|proposed\s+menu|confirmed\s+menu)[:\s]+([^\n]+)/i
+    );
+    if (commaMatch) {
+      commaList = commaMatch[1].split(/,|;/).map((s) => s.trim()).filter(isDishName);
+    }
+
+    // 2d: Bullet list — LAST RESORT, and only scan BEFORE any "Ingredients/Bahan" section
+    // to prevent ingredient sub-bullets from being treated as menu items
+    const ingredientSplit = plain.search(/\n(?:main\s+ingredients?|bahan(?:-bahan)?)[:\s]/i);
+    const menuOnly = ingredientSplit > 0 ? plain.slice(0, ingredientSplit) : plain;
+    const bullets = (menuOnly.match(/^[-•*]\s+(.+)$/gm) ?? [])
+      .map((s) => s.replace(/^[-•*]\s+/, '').split(/[:(]/)[0].trim())
+      .filter(isDishName);
+
+    // Priority order — numbered/labeled/comma are more reliable than bullets
+    if (numbered.length >= 2) menuItems = numbered.slice(0, 8);
+    else if (labeled.length >= 2) menuItems = labeled.slice(0, 8);
+    else if (commaList.length >= 2) menuItems = commaList.slice(0, 8);
+    else menuItems = bullets.slice(0, 8);
   }
+
+  // Strategy 3: Abang Lorry — only scan a clearly labeled "Menu Overview" section
+  if (menuItems.length < 3 && abangLorry) {
+    const plain = stripMd(abangLorry.content);
+    const sectionMatch = plain.match(
+      /(?:menu\s+overview|cadangan\s+menu|confirmed\s+menu|ringkasan\s+menu)[:\s\n]+([\s\S]{0,400}?)(?:\n\n|\d+\.\s+(?!Nasi|Kari|Gulai|Rendang|Ayam))/i
+    );
+    if (sectionMatch) {
+      const items = (sectionMatch[1].match(/^\d+[.)]\s+(.+)$/gm) ?? [])
+        .map((s) => s.replace(/^\d+[.)]\s+/, '').split(/[(\[:]/)[0].trim())
+        .filter(isDishName);
+      if (items.length > menuItems.length) menuItems = items.slice(0, 8);
+    }
+  }
+
+  // Deduplicate (safety net)
+  menuItems = [...new Set(menuItems)];
+
+  // Build categorised menu (uses explicit labels from strategy 2b if available, else keyword guess)
+  const menuWithCategories: MenuItem[] = menuItems.map((name) => ({
+    name,
+    category: categoryMap[name] ?? guessCategoryFromName(name),
+  }));
 
   // ── Shopping list (Rewang) ────────────────────────────────────────────────
   const tokeyPasar = messages.find((m) => m.agent === 'Tokey_Pasar');
@@ -203,5 +303,5 @@ export function parseMessages(messages: AgentMessage[], mode: 'katering' | 'rewa
     /halal/i.test(allPlain) &&
     !/tidak halal|non[- ]halal/i.test(allPlain);
 
-  return { budget, logistics, menuItems, finalSummary, totalPax, isHalal, mode, shoppingLines };
+  return { budget, logistics, menuItems, menuWithCategories, finalSummary, totalPax, isHalal, mode, shoppingLines };
 }

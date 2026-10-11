@@ -14,6 +14,16 @@ function fmt(n: number | null) {
   return `RM ${n.toLocaleString('en-MY', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+const CATEGORY_CFG: Record<string, { icon: string; label_en: string; label_ms: string }> = {
+  'Main Rice': { icon: '🍚', label_en: 'Main Rice',  label_ms: 'Nasi Utama' },
+  'Main Dish': { icon: '🍖', label_en: 'Main Dish',  label_ms: 'Lauk Utama' },
+  'Side Dish': { icon: '🥗', label_en: 'Side Dish',  label_ms: 'Lauk Sampingan' },
+  'Dessert':   { icon: '🍮', label_en: 'Dessert',    label_ms: 'Pencuci Mulut' },
+  'Soup':      { icon: '🍲', label_en: 'Soup',       label_ms: 'Sup' },
+  'Other':     { icon: '🍽️', label_en: 'Other',      label_ms: 'Lain-lain' },
+};
+const CATEGORY_ORDER = ['Main Rice', 'Main Dish', 'Side Dish', 'Soup', 'Dessert', 'Other'];
+
 const T = {
   en: {
     subtitle: 'Catering Quotation',
@@ -50,9 +60,18 @@ const T = {
 } as const;
 
 export function QuotationCard({ data, language = 'ms' }: Props) {
-  const { budget, menuItems, totalPax, finalSummary } = data;
+  const { budget, menuItems, menuWithCategories, totalPax, finalSummary } = data;
   const t = T[language];
   const [menuOpen, setMenuOpen] = useState(true);
+
+  // Group by category in display order
+  const grouped = CATEGORY_ORDER
+    .map((cat) => ({
+      cat,
+      cfg: CATEGORY_CFG[cat],
+      items: menuWithCategories.filter((m) => m.category === cat).map((m) => m.name),
+    }))
+    .filter((g) => g.items.length > 0);
 
   return (
     <motion.div
@@ -106,21 +125,36 @@ export function QuotationCard({ data, language = 'ms' }: Props) {
             </button>
             <AnimatePresence initial={false}>
               {menuOpen && (
-                <motion.ul
+                <motion.div
                   key="menu"
                   initial={{ height: 0, opacity: 0 }}
                   animate={{ height: 'auto', opacity: 1 }}
                   exit={{ height: 0, opacity: 0 }}
                   transition={{ duration: 0.2 }}
-                  className="grid grid-cols-1 sm:grid-cols-2 gap-1 overflow-hidden"
+                  className="flex flex-col gap-2 overflow-hidden"
                 >
-                  {menuItems.map((item, i) => (
-                    <li key={i} className="flex items-center gap-2 text-sm text-stone-700">
+                  {grouped.length > 0 ? grouped.map(({ cat, cfg, items }) => (
+                    <div key={cat}>
+                      <p className="text-xs font-semibold text-stone-400 uppercase tracking-wider mb-1 flex items-center gap-1">
+                        <span>{cfg.icon}</span>
+                        {language === 'en' ? cfg.label_en : cfg.label_ms}
+                      </p>
+                      <ul className="flex flex-col gap-0.5 pl-1">
+                        {items.map((item, i) => (
+                          <li key={i} className="flex items-center gap-2 text-sm text-stone-700">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0" />
+                            {item}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )) : menuItems.map((item, i) => (
+                    <div key={i} className="flex items-center gap-2 text-sm text-stone-700">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0" />
                       {item}
-                    </li>
+                    </div>
                   ))}
-                </motion.ul>
+                </motion.div>
               )}
             </AnimatePresence>
           </div>
